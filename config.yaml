@@ -1,28 +1,13 @@
-port_name: 'Dummy Device'
 sensitivity: 30
 
-# Example of bindings section maps your MIDI notes to specific keys or functions
-# Mouse functions available: mouse_move_up, mouse_move_down, mouse_move_left, mouse_move_right,                    mouse_left_click, mouse_middle_click, mouse_right_click, increase_sensitivity, decrease_sensitivity, reset_sensitivity
-bindings:
-  36: A
-  37: W
-  38: S
-  39: D
-  40: SPACE
-  41: SHIFT
-  42: E
-  43: TAB
-  44: M
-  45: mouse_move_up
-  46: mouse_move_down
-  47: mouse_move_left
-  48: mouse_move_right
-  49: increase_sensitivity
-  50: reset_sensitivity
-  51: decrease_sensitivity
-  52: mouse_left_click
-  53: mouse_middle_click
-  54: mouse_right_click
+controllers:
+  - port_name: 'Example port'
+    bindings:
+      74: '1'
+
+  - port_name: 'Example port 2'
+    bindings:
+      53: '4'
 
 # Do not modify this section!
 # Use keys below to set values of each bindings above!

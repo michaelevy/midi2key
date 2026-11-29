@@ -3,9 +3,14 @@ import argparse
 import os
 import sys
 import time
+from contextlib import ExitStack
+from dataclasses import dataclass
 from ctypes import c_uint, windll
 import mido
 import yaml
+
+# Use PortMidi through Pygame unless a backend is explicitly requested.
+mido.set_backend(os.environ.get('MIDO_BACKEND', 'mido.backends.pygame'))
 
 KEYEVENTF_UP = 0x0002
 MOUSEEVENTF_MOVE = 0x0001
@@ -16,8 +21,39 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 SENSITIVITY = 30 # Configured via yaml
-mouse_events = set()
-action_map = {}
+
+@dataclass
+class Controller:
+    '''A MIDI input and its independent note bindings.'''
+    port_name: str
+    actions: dict
+
+
+class HeldKeys:
+    '''Keep keys held until every source has released them.'''
+
+    def __init__(self):
+        self.sources = {}
+
+    def press(self, source, key):
+        '''Ignore repeated note-ons from the same source.'''
+        if source in self.sources:
+            return
+        if key not in self.sources.values():
+            press_key(key)
+        self.sources[source] = key
+
+    def release(self, source):
+        '''Release only when no other note is holding this key.'''
+        key = self.sources.pop(source, None)
+        if key is not None and key not in self.sources.values():
+            release_key(key)
+
+    def release_all(self):
+        '''Release held keys when listening stops or fails.'''
+        for key in set(self.sources.values()):
+            release_key(key)
+        self.sources.clear()
 
 # Setup argparse
 def setup_argparse():
@@ -38,59 +74,60 @@ def setup_argparse():
                         version=f'%(prog)s {version}',
                         help='Show program\'s version number')
     return parser.parse_args()
-def handle_ports(args, config_port_name):
-    '''Handle MIDI ports and return the port name.'''
-    if args.ports:
-        # pylint: disable=no-member
-        ports = mido.get_input_names()
-        if not ports:
-            print("No MIDI ports available. Please connect a MIDI device and try again.")
-            return None
-        print("Accessible MIDI ports:")
-        for port in ports:
-            print("- ", port)
-        return None
+def handle_ports(args, controllers):
+    """List ports or validate all configured controller ports."""
+    # Mido exports backend methods dynamically.
     # pylint: disable=no-member
     ports = mido.get_input_names()
-    port_name = config_port_name
-    if not ports:
-        print("No MIDI ports available. Please connect a MIDI device and try again.")
-        return None
-    return port_name
-def handle_note_down(note, listen_only):
-    '''Handle a key down event.'''
-    if listen_only or not note:
-        return
-    ret = action_map.get(note)
-    if ret is not None:
-        if note in mouse_events and callable(ret):
-            ret()
+    if args.ports:
+        if not ports:
+            print("No MIDI ports available. Please connect a MIDI device and try again.")
         else:
-            press_key(ret)
+            print("Accessible MIDI ports:")
+            for port in ports:
+                print("- ", port)
+        return None
+    missing = [controller.port_name for controller in controllers
+               if controller.port_name not in ports]
+    if missing:
+        raise ValueError(f"MIDI ports not available: {', '.join(missing)}. "
+                         "Use 'python midi2key.py -p' to list available ports.")
+    return controllers
 
-def handle_note_up(note, listen_only):
-    '''Handle a key up event.'''
-    if listen_only or not note:
+
+def handle_message(message, controller, listen_only, held_keys):
+    """Dispatch a note using the mapping belonging to its input port."""
+    if message.type not in ('note_on', 'note_off'):
         return
-    ret = action_map.get(note)
-    if ret is not None and note not in mouse_events:
-        release_key(ret)
+    down = message.type == 'note_on' and message.velocity > 0
+    label = 'Key down' if down else 'Key up'
+    print(f'[{controller.port_name}] {label}: {message.note}'
+          f' (channel {message.channel + 1}, velocity {message.velocity})')
+    if listen_only:
+        return
+    source = (controller.port_name, message.channel, message.note)
+    action = controller.actions.get(message.note)
+    if not down:
+        held_keys.release(source)
+    elif callable(action):
+        action()
+    elif action is not None:
+        held_keys.press(source, action)
 
-def handle_messages(inport, args):
-    '''Handle MIDI messages and simulate actions.'''
-    while True:
-        for message in inport.iter_pending():
-            if message.type == 'note_on':
-                if message.velocity > 0:
-                    print(f'\n\nKey down: {message.note} with velocity: {message.velocity}')
-                    handle_note_down(message.note, args.listen_only)
-                else:
-                    print(f'Key up: {message.note}')
-                    handle_note_up(message.note, args.listen_only)
-            elif message.type == 'note_off':
-                print(f'Key up: {message.note}')
-                handle_note_up(message.note, args.listen_only)
-        time.sleep(0.01)
+
+def handle_messages(inputs, args):
+    """Poll every controller without blocking on any one input."""
+    held_keys = HeldKeys()
+    try:
+        while True:
+            for controller, inport in inputs:
+                for message in inport.iter_pending():
+                    handle_message(message, controller, args.listen_only, held_keys)
+            time.sleep(0.01)
+    finally:
+        held_keys.release_all()
+
+
 def load_config():
     '''Load configuration from config.yaml.'''
     # pylint: disable=global-statement
@@ -105,7 +142,9 @@ def load_config():
     with open(config_file, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
 
-    key_map = config.get('keys', {})
+    if not isinstance(config, dict):
+        raise ValueError('config.yaml must contain a YAML mapping.')
+    key_map = {str(key).upper(): value for key, value in config.get('keys', {}).items()}
     func_map = {
         'mouse_move_up': mouse_move_up,
         'mouse_move_down': mouse_move_down,
@@ -120,52 +159,80 @@ def load_config():
     }
 
     SENSITIVITY = config.get('sensitivity', 30)
-    port_name_cfg = config.get('port_name', '')
+    entries = config.get('controllers', [config])
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('controllers must be a non-empty list.')
+    controllers = []
+    port_names = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError('Each controller must contain port_name and bindings.')
+        port_name = entry.get('port_name')
+        if not isinstance(port_name, str) or not port_name.strip():
+            raise ValueError('Each controller needs a non-empty port_name.')
+        if port_name in port_names:
+            raise ValueError(f"Duplicate controller port_name: '{port_name}'.")
+        port_names.add(port_name)
+        actions = compile_bindings(entry.get('bindings', {}), key_map, func_map, port_name)
+        controllers.append(Controller(port_name, actions))
+    return controllers
 
-    bindings = config.get('bindings', {})
-    action_map.clear()
-    mouse_events.clear()
 
+def compile_bindings(bindings, key_map, func_map, port_name):
+    """Resolve one controller's bindings without sharing its note map."""
+    if not isinstance(bindings, dict):
+        raise ValueError(f"bindings for '{port_name}' must be a YAML mapping.")
+    actions = {}
     for note, action_name in bindings.items():
+        if isinstance(note, bool) or not isinstance(note, int) or not 0 <= note <= 127:
+            raise ValueError(f"Invalid MIDI note '{note}' for '{port_name}'; use 0-127.")
         if action_name is None:
             continue
-        # Convert integer keys to string to match YAML keys if needed
-        action_name_str = (
-            str(action_name).upper() if isinstance(action_name, (int, str))
-            else action_name
-        )
-
+        if not isinstance(action_name, (int, str)):
+            raise ValueError(f"Invalid action for note {note} on '{port_name}'.")
         if action_name in func_map:
-            action_map[note] = func_map[action_name]
-            mouse_events.add(note)
-        elif action_name_str in key_map:
-            action_map[note] = key_map[action_name_str]
-        elif action_name in key_map:
-            action_map[note] = key_map[action_name]
+            actions[note] = func_map[action_name]
+        elif str(action_name).upper() in key_map:
+            actions[note] = key_map[str(action_name).upper()]
         else:
-            print(f"Warning: Unknown action '{action_name}' for note {note}")
+            print(f"Warning: Unknown action '{action_name}' for note {note} "
+                  f"on '{port_name}'")
+    return actions
 
-    return port_name_cfg
 
 def main():
-    '''Main function to run the program.'''
-    port_name_cfg = load_config()
+    """Open every configured controller and listen until interrupted."""
     args = setup_argparse()
-    port_name = handle_ports(args, port_name_cfg)
-    if port_name:
-        # pylint: disable=no-member
-        try:
-            with mido.open_input(port_name) as inport:
-                print(f"Listening on port: {port_name}")
-                handle_messages(inport, args)
-        except OSError:
-            print(f"\nError: Could not open MIDI port '{port_name}'.")
-            print("Please check your configuration or connect the device.")
-            print("- Use 'python midi2key.py -p' to list available ports.")
-            sys.exit(1)
-        except KeyboardInterrupt:
-            print("\nProgram terminated by user.")
-            sys.exit(0)
+    try:
+        if args.ports:
+            handle_ports(args, [])
+            return
+        controllers = handle_ports(args, load_config())
+        with ExitStack() as stack:
+            inputs = []
+            for controller in controllers:
+                try:
+                    # Some MIDI backends raise a plain Exception for driver errors.
+                    # pylint: disable=no-member
+                    inport = mido.open_input(controller.port_name)
+                except Exception as error:
+                    raise OSError(
+                        f"Could not open MIDI port '{controller.port_name}': {error}. "
+                        "Close other copies of midi2key and any music apps using this "
+                        "input (for example Ableton Live or Maschine), then try again. "
+                        "If it still fails, reconnect the controller."
+                    ) from error
+                inport = stack.enter_context(inport)
+                inputs.append((controller, inport))
+                print(f"Listening on port: {controller.port_name}")
+            handle_messages(inputs, args)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f'\nError: {error}')
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nProgram terminated by user.")
+
+
 def press_key(hex_code):
     '''Press a key based on the hex code provided.'''
     windll.user32.keybd_event(hex_code, 0, 0, 0)
@@ -279,4 +346,3 @@ def reset_sensitivity():
     print(f"Sensitivity reset: {SENSITIVITY}")
 if __name__ == '__main__':
     main()
-    

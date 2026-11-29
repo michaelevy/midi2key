@@ -1,19 +1,6 @@
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/xEdziu/midi2key/total)
-![GitHub Tag](https://img.shields.io/github/v/tag/xEdziu/midi2key)
-![pylint](https://img.shields.io/badge/PyLint%20Score-10.00-brightgreen?logo=python&logoColor=white)
-
 # MIDI to PC Keystrokes script
 
-> Can I play Muck on my yamaha keyboard? Let me check...
-
-# Introduction
-
-This script is a product of curiosity and will to have fun with friends! I've created this script to be able to play games on my PC using my Yamaha Piaggero NP-32 keyboard.
-
-One could ask: "Why would you want to do that?". Well, the answer is simple - because I can! And because it's fun!
-
-It's build from the scratch using `mido` and `ctypes` libraries.
-I've also used `argparse` to read cli arguments.
+This is a fork for using multiple midi devices simultaneously
 
 # Requirements
 
@@ -21,10 +8,15 @@ I've also used `argparse` to read cli arguments.
 - install required python libraries:
 
 ```bash
-$ pip install -r requirements.txt
+$ python -m pip install -r requirements.txt
 ```
 
 # Usage
+
+MIDI access uses Mido's Pygame backend, provided by `pygame-ce`, by default.
+To use another installed backend, set the `MIDO_BACKEND` environment variable
+(for example, `mido.backends.rtmidi`). Port names can differ between backends;
+use `-p` to find the exact name for `config.yaml`.
 
 - for help, run `python3 midi2key.py -h`
 - if you are using this for a first time, you need to know the name of your MIDI device. You can list all available devices by running `python3 midi2key.py -p`. This will list all available MIDI devices (ports) that are connected to your computer - you need to find the name of your MIDI device in this list and copy it. You will need to change the `port_name` variable in `config.yaml` to match the name of your MIDI device, e.g. `port_name: 'Piaggero-1 0'` for Yamaha Piaggero NP-12 keyboard.
@@ -41,6 +33,40 @@ Open `config.yaml` in your favorite text editor.
 At the top of the file, you can set your MIDI port name, e.g. for Casio USB-MIDI device it would be something like this:
 `port_name: 'CASIO USB-MIDI 0'`
 You can also adjust the default speed of the mouse cursor movements by modifying the `sensitivity: 30` parameter.
+
+## Using multiple MIDI controllers
+
+To listen to several controllers at the same time, replace the top-level
+`port_name` and `bindings` with a `controllers` list. Each controller has its own
+bindings, so the same note can trigger different actions on different devices:
+
+```yaml
+sensitivity: 30
+controllers:
+  - port_name: 'Keyboard MIDI 0'
+    bindings:
+      36: A
+      37: W
+  - port_name: 'Pad Controller MIDI 1'
+    bindings:
+      36: SPACE
+      37: mouse_left_click
+
+# Keep the existing keys section below this.
+```
+
+Use `python midi2key.py -p` to find the exact port names. Each port may appear
+only once, and all configured controllers must be connected when starting the
+script. Start normally with `python midi2key.py`, or use `-l` to discover notes;
+the output identifies the port and MIDI channel for each event.
+
+The `keys` table and mouse `sensitivity` are shared. Bindings inside each
+controller are independent and apply to all its MIDI channels. When `controllers`
+is present, the top-level `port_name` and `bindings` are ignored. Existing
+single-controller configurations continue to work unchanged.
+
+If several notes or controllers hold the same PC key, the key stays pressed
+until all of them release it. Held keys are also released when listening exits.
 
 ## Mapping MIDI device keys to PC keyboard keys
 

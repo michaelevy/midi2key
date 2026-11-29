@@ -1,6 +1,4 @@
 pylint
 mido
-python-rtmidi
-ctype
-argparse
+pygame-ce
 PyYAML

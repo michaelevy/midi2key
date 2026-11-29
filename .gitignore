@@ -1,1 +1,4 @@
 venv/
+.venv/
+.venv314/
+__pycache__/
